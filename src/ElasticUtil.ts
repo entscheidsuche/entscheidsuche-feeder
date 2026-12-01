@@ -80,6 +80,87 @@ export class ElasticUtil {
         });
     }
 
+    // AENDERUNG: neue Funktion.
+    // WARUM: Vor und nach dem Indexieren der Chunks muss geprueft werden, ob das Dokument noch im Hauptindex
+    // steht (ein geloeschtes Dokument darf keine Chunks bekommen). Die vorhandene Funktion existsDocument
+    // eignet sich dafuer nicht: sie wertet jede Antwort ausser 200 als "nicht vorhanden", also auch einen
+    // Berechtigungs- oder Serverfehler. Hier gilt nur 404 als "nicht vorhanden", alles andere wird geworfen.
+    // HEAD auf die Dokument-ID ist realtime: ein eben erst indexiertes Dokument wird gefunden.
+    async documentExists(index: string, id: string): Promise<boolean> {
+        return Axios.head(`${this.elasticsearchHost}/${index}/_doc/${encodeURIComponent(id)}`, {
+            auth: {
+                username: this.elasticsearchUser,
+                password: this.elasticsearchPassword
+            },
+            httpsAgent: this.agent
+        }).then(() => true).catch(err => {
+            if (err.response?.status === 404) {
+                return false;
+            }
+            throw {index, id, message: err.message, code: err.code, status: err.response?.status};
+        });
+    }
+
+    // AENDERUNG: neue Funktion.
+    // WARUM: Liefert, welche der IDs in den angegebenen Indizes stehen. Gebraucht wird das (a) fuer die
+    // Existenzpruefung, wenn der Spider des Dokuments nicht bekannt ist (/indexMicroChunk), und (b) um vor dem
+    // Loeschen von Chunks festzustellen, ob ein Dokument unter einem anderen Spider indexiert ist.
+    // indexPattern ist ein Muster wie "praefix-*", optional mit Ausschluss: "praefix-*,-praefix-ch_bger".
+    async idsInIndices(indexPattern: string, ids: Array<string>): Promise<Set<string>> {
+        const found = new Set<string>();
+        const batchSize = 1000;
+        for (let start = 0; start < ids.length; start += batchSize) {
+            const batch = ids.slice(start, start + batchSize);
+            const resp = await Axios.post(
+                `${this.elasticsearchHost}/${indexPattern}/_search?ignore_unavailable=true&allow_no_indices=true`, {
+                    // Dieselbe ID kann in mehreren Indizes stehen.
+                    size: Math.min(batch.length * 3, 10000),
+                    _source: false,
+                    query: {ids: {values: batch}}
+                }, {
+                    maxContentLength: Infinity,
+                    maxBodyLength: Infinity,
+                    auth: {
+                        username: this.elasticsearchUser,
+                        password: this.elasticsearchPassword
+                    },
+                    httpsAgent: this.agent
+                }).catch(err => {
+                    throw {index: indexPattern, message: err.message, code: err.code, status: err.response?.status,
+                        response: err.response?.data?.error};
+                });
+            for (const hit of (resp.data?.hits?.hits ?? []) as Array<any>) {
+                found.add(hit._id);
+            }
+        }
+        return found;
+    }
+
+    // AENDERUNG: neue Funktion.
+    // WARUM: Chunks werden jetzt geloescht (geloeschte Dokumente, alte Versionen, ueberzaehlige Chunks). Die
+    // Chunks eines Dokuments sind nur ueber das Feld documentId zu finden, deshalb _delete_by_query.
+    // conflicts=proceed: ein Chunk, der sich waehrend der Abfrage aendert, wird uebersprungen statt den
+    // ganzen Aufruf scheitern zu lassen. Rueckgabe: Zahl der geloeschten Eintraege.
+    async deleteByQuery(index: string, query: any): Promise<number> {
+        return Axios.post(`${this.elasticsearchHost}/${index}/_delete_by_query?conflicts=proceed`, {query}, {
+            maxContentLength: Infinity,
+            maxBodyLength: Infinity,
+            auth: {
+                username: this.elasticsearchUser,
+                password: this.elasticsearchPassword
+            },
+            httpsAgent: this.agent
+        }).then(resp => (resp.data?.deleted ?? 0) as number).catch(err => {
+            throw {
+                index,
+                message: err.message,
+                code: err.code,
+                status: err.response?.status,
+                response: err.response?.data?.error
+            };
+        });
+    }
+
     // Indexes the documents with _bulk, split into requests of at most BULK_MAX_BYTES (default 20 MB).
     // Elasticsearch rejects larger requests with 413 (http.max_content_length, 100 MB by default), which
     // documents with thousands of micro chunks would otherwise exceed.

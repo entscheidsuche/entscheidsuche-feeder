@@ -33,7 +33,21 @@ export type RetryPlan = {
     selectedIds: Array<string>
 }
 
+// AENDERUNG: neuer Typ fuer die Optionen von processDocument.
+// WARUM: spider - damit die Existenzpruefung den Index des Spiders direkt lesen kann (aus der Queue bekannt).
+// checkExists=false - der Import (/import, /import/retry) indexiert Dokumente aus dem Quellindex, die nicht
+// zwingend im eigenen Hauptindex stehen; dort darf die Pruefung nicht greifen.
+export type ProcessOptions = {
+    spider?: string,
+    checkExists?: boolean
+}
+
 export class ChunkProcessor {
+
+    // AENDERUNG: neue Konstante.
+    // WARUM: Obergrenze fuer den Neustart in processDocument, wenn der Chunker das Dokument waehrend des
+    // Abrufs neu zerlegt hat (sonst waere bei dauernd wechselnder Zerlegung eine Endlosschleife moeglich).
+    private static readonly MAX_VERSION_RESTARTS = 2;
 
     private chunkApiUrl: string;
 
@@ -61,6 +75,10 @@ export class ChunkProcessor {
 
     private elasticUtil: ElasticUtil;
 
+    // AENDERUNG: neues Feld (aus ELASTICSEARCH_INDEX, wie im SpiderProcessor).
+    // WARUM: Fuer die Existenzpruefung muss der Hauptindex eines Dokuments bekannt sein: <Praefix>-<spider>.
+    private readonly documentIndexPrefix: string;
+
     private importStatus?: ImportStatus;
     // Failures of earlier runs that the current retry does not touch (not selected, or not yet attempted).
     private retainedFailures: Array<ImportFailure> = [];
@@ -87,6 +105,7 @@ export class ChunkProcessor {
         this.bigDims = parseInt(`${process.env.EMBED_BIG_DIMS || 4096}`);
         this.microDims = parseInt(`${process.env.EMBED_MICRO_DIMS || 1024}`);
         this.fetchConcurrency = parseInt(`${process.env.CHUNK_FETCH_CONCURRENCY || 16}`);
+        this.documentIndexPrefix = `${process.env.ELASTICSEARCH_INDEX}`;
     }
 
     async ensureIndices(): Promise<void> {
@@ -106,33 +125,138 @@ export class ChunkProcessor {
     // Indexes big chunks and micro chunks of a document, fetching its chunk metadata only once. Both passes
     // run in parallel: they use different vLLM servers, and the micro chunk downloads overlap with the
     // big chunk embedding. Returns the time spent fetching the chunk metadata, in ms.
-    async processDocument(documentId: string): Promise<number> {
-        const startTime = Date.now();
-        const chunksMeta = await this.fetchChunkMetadata(documentId);
-        const metaMs = Date.now() - startTime;
-        // Wait for both passes even if one fails, so no work for this document is still running afterwards.
-        const results = await Promise.all([
-            this.processChunks(chunksMeta, documentId).then(() => ({ok: true, error: undefined as any}), error => ({ok: false, error})),
-            this.processMicroChunks(chunksMeta, documentId).then(() => ({ok: true, error: undefined as any}), error => ({ok: false, error}))
-        ]);
-        const failed = results.find(result => !result.ok);
-        if (failed) {
-            throw failed.error;
+    //
+    // AENDERUNG: processDocument prueft jetzt, ob das Dokument im Hauptindex steht, raeumt nach dem Indexieren
+    // die uebrigen Chunks des Dokuments ab und beginnt neu, wenn der Chunker inzwischen neu zerlegt hat.
+    // WARUM: Die Chunk-IDs tragen seit der Chunker-Umstellung die Version der Zerlegung
+    // (<dok>_<version>_C0001): aendert sich ein Dokument, bekommen alle seine Chunks neue IDs. Der Feeder
+    // behandelt die IDs weiter als undurchsichtig und indexiert, was fehlt. Damit die alte Fassung nicht neben
+    // der neuen im Index steht, muss er danach alles andere zu diesem Dokument loeschen. Die Einzelschritte
+    // sind unten jeweils begruendet. Rueckgabe 0, wenn das Dokument uebersprungen wurde.
+    async processDocument(documentId: string, options: ProcessOptions = {}): Promise<number> {
+        // AENDERUNG: Existenzpruefung vor dem Indexieren.
+        // WARUM: Ein Dokument kann geloescht worden sein, nachdem es in die Queue gestellt wurde. Seine Chunks
+        // wuerde spaeter niemand mehr entfernen. Uebersprungen heisst "erledigt", nicht "fehlgeschlagen".
+        const checkExists = options.checkExists !== false;
+        if (checkExists && await this.documentIsGone(documentId, options.spider)) {
+            console.log(`${documentId}: not in the main index, chunks not indexed`);
+            return 0;
+        }
+        let metaMs = 0;
+        // AENDERUNG: Schleife um Abruf und Indexieren.
+        // WARUM: siehe Neustart unten (Chunker hat waehrend des Abrufs neu zerlegt).
+        for (let restart = 0; ; restart++) {
+            const startTime = Date.now();
+            const chunksMeta = await this.fetchChunkMetadata(documentId);
+            metaMs = Date.now() - startTime;
+            // Wait for both passes even if one fails, so no work for this document is still running afterwards.
+            // AENDERUNG: Die beiden Durchgaenge liefern jetzt die IDs der aktuellen Zerlegung (ids).
+            // WARUM: Sie werden unten fuer das Aufraeumen gebraucht.
+            const results = await Promise.all([
+                this.processChunks(chunksMeta, documentId).then(ids => ({ok: true, ids, error: undefined as any}), error => ({ok: false, ids: [] as Array<string>, error})),
+                this.processMicroChunks(chunksMeta, documentId).then(ids => ({ok: true, ids, error: undefined as any}), error => ({ok: false, ids: [] as Array<string>, error}))
+            ]);
+            const failed = results.find(result => !result.ok);
+            if (failed) {
+                // AENDERUNG: Neustart, wenn ein Chunk-Abruf mit 404 gescheitert ist (chunkGone, siehe fetchChunk).
+                // WARUM: Der Chunker liefert nur die aktuelle Zerlegung. Hat er das Dokument zwischen dem Abruf
+                // der Metadaten und dem Abruf der Texte neu zerlegt (z.B. weil die zweite Feeder-Instanz
+                // angefragt hat), gibt es die IDs aus den Metadaten nicht mehr. Mit frischen Metadaten klappt es.
+                if (results.some(result => result.error?.chunkGone) && restart < ChunkProcessor.MAX_VERSION_RESTARTS) {
+                    console.log(`${documentId}: chunks were replaced by a newer version while fetching, starting over`);
+                    continue;
+                }
+                throw failed.error;
+            }
+            // AENDERUNG: Aufraeumen nach einem vollstaendigen Durchgang.
+            // WARUM: Alles, was zu diesem Dokument im Index steht und nicht zur eben indexierten Zerlegung
+            // gehoert, ist veraltet: die vorige Version oder ueberzaehlige Chunks eines kuerzer gewordenen
+            // Dokuments. Erst nach Erfolg beider Durchgaenge, damit bei einem Fehler die alte Fassung bleibt.
+            await this.deleteOtherChunks(this.bigIndex, documentId, results[0].ids);
+            await this.deleteOtherChunks(this.microIndex, documentId, results[1].ids);
+            break;
+        }
+        // AENDERUNG: Existenzpruefung nach dem Indexieren.
+        // WARUM: Wurde das Dokument geloescht, waehrend seine Chunks indexiert wurden, hat das Loeschen die
+        // eben geschriebenen Chunks nicht erfasst. Sie werden hier wieder entfernt.
+        if (checkExists && await this.documentIsGone(documentId, options.spider)) {
+            console.log(`${documentId}: deleted while its chunks were indexed, removing them`);
+            await this.deleteChunksOfDocuments([documentId]);
         }
         return metaMs;
     }
 
-    async processChunks(chunksMeta: any, documentId: string): Promise<void> {
+    // AENDERUNG: neue Funktion.
+    // WARUM: Existenzpruefung fuer processDocument und indexMicroChunks. True nur, wenn der Hauptindex gelesen
+    // wurde und das Dokument nicht enthaelt. Scheitert die Pruefung selbst (Netz, Berechtigung), gilt das
+    // Dokument als vorhanden: die Chunks geloeschter Dokumente entfernt der SpiderProcessor ohnehin bei jedem
+    // Lauf wieder, waehrend zu Unrecht nicht indexierte Chunks einfach fehlen wuerden.
+    private async documentIsGone(documentId: string, spider?: string): Promise<boolean> {
+        try {
+            if (spider) {
+                return !await this.elasticUtil.documentExists(`${this.documentIndexPrefix}-${spider.toLowerCase()}`, documentId);
+            }
+            return !(await this.elasticUtil.idsInIndices(`${this.documentIndexPrefix}-*`, [documentId])).has(documentId);
+        } catch (error) {
+            console.log(`${documentId}: could not check the main index, assuming the document exists: ${JSON.stringify(errorInfo(error))}`);
+            return false;
+        }
+    }
+
+    // AENDERUNG: neue Funktion.
+    // WARUM: Loescht alle Chunks (gross und micro) der angegebenen Dokumente. Aufgerufen vom SpiderProcessor
+    // fuer geloeschte Dokumente und oben fuer ein waehrend der Indexierung geloeschtes Dokument.
+    // Rueckgabe: Zahl der geloeschten Chunks.
+    async deleteChunksOfDocuments(documentIds: Array<string>): Promise<number> {
+        let deleted = 0;
+        const batchSize = 1000;
+        for (let start = 0; start < documentIds.length; start += batchSize) {
+            const query = {terms: {documentId: documentIds.slice(start, start + batchSize)}};
+            deleted += await this.elasticUtil.deleteByQuery(this.bigIndex, query);
+            deleted += await this.elasticUtil.deleteByQuery(this.microIndex, query);
+        }
+        return deleted;
+    }
+
+    // AENDERUNG: neue Funktion.
+    // WARUM: Aufraeumen in processDocument - loescht die Chunks eines Dokuments, deren ID nicht in currentIds
+    // steht. Ohne aktuelle IDs wird nichts geloescht: der Chunker liefert immer mindestens einen Chunk, eine
+    // leere Liste deutet auf fehlerhafte Metadaten, und dann alles zu loeschen waere die falsche Reaktion.
+    private async deleteOtherChunks(index: string, documentId: string, currentIds: Array<string>): Promise<void> {
+        if (currentIds.length === 0) {
+            console.log(`${documentId}: no current chunks for ${index}, other chunks not removed`);
+            return;
+        }
+        const mustNot: Array<any> = [];
+        const batchSize = 10000;
+        for (let start = 0; start < currentIds.length; start += batchSize) {
+            mustNot.push({ids: {values: currentIds.slice(start, start + batchSize)}});
+        }
+        const deleted = await this.elasticUtil.deleteByQuery(index, {
+            bool: {
+                filter: [{term: {documentId: documentId}}],
+                must_not: mustNot
+            }
+        });
+        if (deleted > 0) {
+            console.log(`${documentId}: removed ${deleted} outdated chunks from ${index}`);
+        }
+    }
+
+    // AENDERUNG: Rueckgabe sind jetzt die IDs aller grossen Chunks der aktuellen Zerlegung (bisher nichts).
+    // WARUM: processDocument braucht sie fuer das Aufraeumen.
+    async processChunks(chunksMeta: any, documentId: string): Promise<Array<string>> {
         try {
             const startTime = Date.now();
             if (!chunksMeta?.Chunks) {
                 console.log(`${documentId}: no chunks`);
             }
             const chunks: Array<any> = (chunksMeta?.Chunks ?? []).map((chunk: any) => ({...chunk, id: ChunkProcessor.normalizeId(chunk.id)}));
-            const existing = await this.elasticUtil.existingIds(this.bigIndex, chunks.map(chunk => chunk.id));
+            const currentIds = chunks.map(chunk => chunk.id as string);
+            const existing = await this.elasticUtil.existingIds(this.bigIndex, currentIds);
             const missing = chunks.filter(chunk => !existing.has(chunk.id));
             if (missing.length === 0) {
-                return;
+                return currentIds;
             }
             const fetched = await this.mapWithConcurrency(missing, chunk => this.fetchChunk(chunk.url));
             const toEmbed = missing
@@ -147,6 +271,7 @@ export class ChunkProcessor {
             })));
             console.log(`${documentId}: ${toEmbed.length} chunks, fetch ${endTimeFetch - startTime} ms, ` +
                 `embed ${endTimeEmbed - endTimeFetch} ms, index ${Date.now() - endTimeEmbed} ms`);
+            return currentIds;
         }
         catch (error) {
             console.error(JSON.stringify(errorInfo(error)));
@@ -155,9 +280,29 @@ export class ChunkProcessor {
     }
 
     async indexMicroChunks(documentId: string, chunkId?: string): Promise<void> {
+        // AENDERUNG: Existenzpruefung.
+        // WARUM: /indexMicroChunk wird von Oberflaeche und MCP-Server fuer Treffer ohne Micro-Chunks aufgerufen.
+        // Ist das Dokument inzwischen geloescht, duerfen keine Micro-Chunks mehr angelegt werden. Der Aufruf
+        // endet dann ohne Fehler; fuer den Aufrufer ist das ein Treffer ohne Auszug.
+        if (await this.documentIsGone(documentId)) {
+            console.log(`${documentId}: not in the main index, micro chunks not indexed`);
+            return;
+        }
         try {
             const startTimeFetch = Date.now();
-            const chunksMeta = await this.fetchChunkMetadata(documentId);
+            // AENDERUNG: 404 des Chunkers wird abgefangen.
+            // WARUM: Kennt der Chunker das Dokument nicht mehr (z.B. gesperrt), ist nichts zu indexieren.
+            // Bisher fuehrte das zu einem Fehler 500 an Oberflaeche bzw. MCP-Server.
+            let chunksMeta;
+            try {
+                chunksMeta = await this.fetchChunkMetadata(documentId);
+            } catch (error: any) {
+                if (error?.status === 404) {
+                    console.log(`${documentId}: unknown to the chunk api, micro chunks not indexed`);
+                    return;
+                }
+                throw error;
+            }
             const endTimeFetch = Date.now();
             console.log(`fetched chunkMeta in ${endTimeFetch - startTimeFetch} ms`);
             await this.processMicroChunks(chunksMeta, documentId, chunkId)
@@ -170,7 +315,9 @@ export class ChunkProcessor {
 
     // Embeds the micro chunks of all selected big chunks of a document together, so they are sent in
     // as few embedding requests as possible.
-    async processMicroChunks(chunksMeta: any, documentId: string, chunkId?: string): Promise<void> {
+    // AENDERUNG: Rueckgabe sind jetzt die IDs der ausgewaehlten Micro-Chunks (bisher nichts).
+    // WARUM: processDocument braucht sie fuer das Aufraeumen.
+    async processMicroChunks(chunksMeta: any, documentId: string, chunkId?: string): Promise<Array<string>> {
         try {
             const startTime = Date.now();
             const microChunks: Array<{meta: any, id: string, chunkId: string}> = [];
@@ -183,10 +330,11 @@ export class ChunkProcessor {
                     microChunks.push({meta: microChunk, id: ChunkProcessor.normalizeId(microChunk.id), chunkId: normalizedChunkId});
                 }
             }
-            const existing = await this.elasticUtil.existingIds(this.microIndex, microChunks.map(microChunk => microChunk.id));
+            const currentIds = microChunks.map(microChunk => microChunk.id);
+            const existing = await this.elasticUtil.existingIds(this.microIndex, currentIds);
             const missing = microChunks.filter(microChunk => !existing.has(microChunk.id));
             if (missing.length === 0) {
-                return;
+                return currentIds;
             }
             const texts = await this.mapWithConcurrency(missing, microChunk => this.fetchChunk(microChunk.meta.url, true));
             const toEmbed = missing
@@ -201,6 +349,7 @@ export class ChunkProcessor {
             })));
             console.log(`${documentId}: ${toEmbed.length} micro chunks, fetch ${endTimeFetch - startTime} ms, ` +
                 `embed ${endTimeEmbed - endTimeFetch} ms, index ${Date.now() - endTimeEmbed} ms`);
+            return currentIds;
         }
         catch (error) {
             console.error(JSON.stringify(errorInfo(error)));
@@ -264,6 +413,13 @@ export class ChunkProcessor {
             .catch((error) => {
                 const info = errorInfo(error);
                 console.log(`failed to fetch chunk ${url}: ${JSON.stringify(info)}`);
+                // AENDERUNG: 404 beim Abruf eines Chunks wird am Fehler markiert.
+                // WARUM: Der Chunker liefert nur die aktuelle Zerlegung. 404 fuer einen Chunk, den er eben
+                // noch aufgelistet hat, heisst: das Dokument wurde dazwischen neu zerlegt. processDocument
+                // erkennt das an dieser Markierung und beginnt mit frischen Metadaten neu.
+                if (info.status === 404) {
+                    info.chunkGone = true;
+                }
                 throw info;
             });
         return responseData;
@@ -772,7 +928,10 @@ export class ChunkProcessor {
         const docStart = Date.now();
         try {
             if (copyDocument) await this.processImportHits(hit)
-            const metaMs = indexMicroChunks ? await this.processDocument(hit._id) : await this.process(hit._id);
+            // AENDERUNG: processDocument wird mit checkExists=false aufgerufen.
+            // WARUM: Die Dokumente des Imports kommen aus dem Quellindex und stehen (ohne copyDocument) nicht
+            // zwingend im eigenen Hauptindex. Die Existenzpruefung wuerde sie sonst alle ueberspringen.
+            const metaMs = indexMicroChunks ? await this.processDocument(hit._id, {checkExists: false}) : await this.process(hit._id);
             status.count++;
             console.log(`import ${status.count}/${status.total}: ${hit._id} done in ${Date.now() - docStart} ms (meta ${metaMs} ms)`);
         }

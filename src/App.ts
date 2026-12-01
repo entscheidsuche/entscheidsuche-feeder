@@ -10,8 +10,11 @@ import {ReportingUtil} from "./ReportingUtil";
 
 const app = express()
 const chunkQueue = new ChunkQueue();
-const processor = new SpiderProcessor(chunkQueue);
+// AENDERUNG: Der ChunkProcessor wird vor dem SpiderProcessor angelegt und ihm uebergeben.
+// WARUM: Der SpiderProcessor loescht jetzt die Chunks geloeschter Dokumente (nicht_mehr_da, Neuaufbau)
+// und braucht dafuer den ChunkProcessor.
 const chunkProcessor = new ChunkProcessor();
+const processor = new SpiderProcessor(chunkQueue, chunkProcessor);
 const chunkQueueProcessor = new ChunkQueueProcessor(chunkQueue, chunkProcessor);
 const reportingUtil = new ReportingUtil();
 chunkProcessor.ensureIndices()

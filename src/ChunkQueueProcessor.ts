@@ -57,7 +57,10 @@ export class ChunkQueueProcessor {
 
     private async processItem(item: ChunkQueueItem): Promise<void> {
         try {
-            await this.chunkProcessor.processDocument(item.documentId);
+            // AENDERUNG: Der Spider des Queue-Eintrags wird mitgegeben.
+            // WARUM: processDocument prueft jetzt, ob das Dokument noch im Hauptindex steht. Mit dem Spider
+            // kann es den Index des Spiders direkt (realtime) lesen, statt ueber alle Indizes zu suchen.
+            await this.chunkProcessor.processDocument(item.documentId, {spider: item.spider});
             await this.queue.complete(item);
         } catch (err) {
             console.error(`failed to process chunk job for document ${item.documentId}:`, err);
