@@ -137,6 +137,28 @@ export class ElasticUtil {
     }
 
     // AENDERUNG: neue Funktion.
+    // WARUM: _delete_by_query sieht nur den durchsuchbaren Stand. Eben per _bulk geschriebene Eintraege (ohne
+    // refresh) sind bis zum naechsten Refresh (Standard 1 s) unsichtbar und wuerden nicht geloescht. Ein
+    // expliziter Refresh vor dem Loeschen macht sie sichtbar. indices: ein oder mehrere Indizes, kommagetrennt.
+    async refresh(indices: string): Promise<void> {
+        await Axios.post(`${this.elasticsearchHost}/${indices}/_refresh`, undefined, {
+            auth: {
+                username: this.elasticsearchUser,
+                password: this.elasticsearchPassword
+            },
+            httpsAgent: this.agent
+        }).catch(err => {
+            throw {
+                index: indices,
+                message: err.message,
+                code: err.code,
+                status: err.response?.status,
+                response: err.response?.data?.error
+            };
+        });
+    }
+
+    // AENDERUNG: neue Funktion.
     // WARUM: Chunks werden jetzt geloescht (geloeschte Dokumente, alte Versionen, ueberzaehlige Chunks). Die
     // Chunks eines Dokuments sind nur ueber das Feld documentId zu finden, deshalb _delete_by_query.
     // conflicts=proceed: ein Chunk, der sich waehrend der Abfrage aendert, wird uebersprungen statt den

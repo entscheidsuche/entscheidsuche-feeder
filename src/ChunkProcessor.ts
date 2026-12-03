@@ -172,6 +172,14 @@ export class ChunkProcessor {
             // WARUM: Alles, was zu diesem Dokument im Index steht und nicht zur eben indexierten Zerlegung
             // gehoert, ist veraltet: die vorige Version oder ueberzaehlige Chunks eines kuerzer gewordenen
             // Dokuments. Erst nach Erfolg beider Durchgaenge, damit bei einem Fehler die alte Fassung bleibt.
+            // AENDERUNG: Refresh der Chunk-Indizes vor dem Aufraeumen, aber nur nach einem Neustart.
+            // WARUM: Der abgebrochene Durchgang kann Chunks der ueberholten Zerlegung eben erst per _bulk (ohne
+            // refresh) geschrieben haben. Fuer _delete_by_query waeren sie noch unsichtbar und blieben stehen.
+            // Ohne Neustart stammen alle zu loeschenden Chunks aus frueheren Laeufen und sind laengst sichtbar;
+            // ein Refresh pro Dokument waere dann unnoetige Last.
+            if (restart > 0) {
+                await this.elasticUtil.refresh(`${this.bigIndex},${this.microIndex}`);
+            }
             await this.deleteOtherChunks(this.bigIndex, documentId, results[0].ids);
             await this.deleteOtherChunks(this.microIndex, documentId, results[1].ids);
             break;
@@ -208,6 +216,14 @@ export class ChunkProcessor {
     // fuer geloeschte Dokumente und oben fuer ein waehrend der Indexierung geloeschtes Dokument.
     // Rueckgabe: Zahl der geloeschten Chunks.
     async deleteChunksOfDocuments(documentIds: Array<string>): Promise<number> {
+        if (documentIds.length === 0) {
+            return 0;
+        }
+        // AENDERUNG: Refresh der beiden Chunk-Indizes vor dem Loeschen.
+        // WARUM: _bulk schreibt ohne refresh. Chunks aus dem letzten Bulk-Request waeren fuer _delete_by_query
+        // sonst evtl. noch unsichtbar und blieben stehen - gerade im Fall "Dokument waehrend der Indexierung
+        // geloescht" (processDocument), wo die Chunks Millisekunden vorher geschrieben wurden.
+        await this.elasticUtil.refresh(`${this.bigIndex},${this.microIndex}`);
         let deleted = 0;
         const batchSize = 1000;
         for (let start = 0; start < documentIds.length; start += batchSize) {
