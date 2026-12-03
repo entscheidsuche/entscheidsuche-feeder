@@ -1,0 +1,154 @@
+{
+  "name": "entscheidsuche.v2",
+  "index_template": {
+    "index_patterns": [
+      "entscheidsuche.v2-*"
+    ],
+    "template": {
+      "settings": {
+        "index": {
+          "number_of_replicas": "0"
+        }
+      },
+      "mappings": {
+        "_routing": {
+          "required": false
+        },
+        "numeric_detection": false,
+        "dynamic_date_formats": [
+          "strict_date_optional_time",
+          "yyyy/MM/dd HH:mm:ss Z||yyyy/MM/dd Z"
+        ],
+        "_source": {
+          "excludes": [],
+          "includes": [],
+          "enabled": true
+        },
+        "dynamic": true,
+        "dynamic_templates": [],
+        "date_detection": true,
+        "properties": {
+          "date": {
+            "index": true,
+            "ignore_malformed": false,
+            "store": false,
+            "type": "date",
+            "doc_values": true
+          },
+          "reference": {
+            "eager_global_ordinals": false,
+            "norms": false,
+            "index": true,
+            "store": false,
+            "type": "keyword",
+            "split_queries_on_whitespace": false,
+            "index_options": "docs",
+            "doc_values": true
+          },
+          "attachment": {
+            "type": "object",
+            "properties": {
+              "date": {
+                "type": "date"
+              },
+              "content_type": {
+                "type": "keyword"
+              },
+              "author": {
+                "type": "text"
+              },
+              "content_url": {
+                "type": "keyword"
+              },
+              "language": {
+                "type": "keyword"
+              },
+              "source": {
+                "type": "keyword"
+              },
+              "title": {
+                "type": "text"
+              },
+              "content": {
+                "store": true,
+                "type": "text"
+              },
+              "content_length": {
+                "type": "long"
+              }
+            }
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "de": {
+                "type": "text"
+              },
+              "it": {
+                "type": "text"
+              },
+              "fr": {
+                "type": "text"
+              }
+            }
+          },
+          "scrapedate": {
+            "type": "date"
+          },
+          "hierarchy": {
+            "eager_global_ordinals": false,
+            "norms": false,
+            "index": true,
+            "store": false,
+            "type": "keyword",
+            "split_queries_on_whitespace": false,
+            "index_options": "docs",
+            "doc_values": true
+          },
+          "canton": {
+            "type": "keyword"
+          },
+          "abstract": {
+            "type": "object",
+            "properties": {
+              "de": {
+                "type": "text"
+              },
+              "it": {
+                "type": "text"
+              },
+              "fr": {
+                "type": "text"
+              }
+            }
+          },
+          "id": {
+            "type": "keyword"
+          },
+          "source": {
+            "type": "keyword"
+          },
+          "title": {
+            "dynamic": true,
+            "type": "object",
+            "enabled": true,
+            "properties": {
+              "de": {
+                "type": "text"
+              },
+              "it": {
+                "type": "text"
+              },
+              "fr": {
+                "type": "text"
+              }
+            }
+          }
+        }
+      }
+    },
+    "composed_of": [],
+    "created_date_millis": 1795180482139,
+    "modified_date_millis": 1795180482139
+  }
+}
