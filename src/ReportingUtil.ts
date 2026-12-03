@@ -17,7 +17,16 @@ export class ReportingUtil {
         );
     }
 
+    // token = rtoken vom Konsolidierer (Query-Parameter 'token' am Request, in App.ts als
+    // spiderUpdate.rtoken gesetzt). Ohne token wird KEIN Status gemeldet (erlaubt manuelle
+    // Feeder-Aufrufe) - das gilt fuer beide Phasen ('insert' und 'chunk'). Der rtoken wird
+    // mitgesendet, damit feeder_status.php die Meldung dem Start-Eintrag zuordnen (und spaeter
+    // per Token absichern) kann.
     async report(spiderUpdate: SpiderUpdate, status: ReportStatus, message: string, phase: ReportPhase = 'insert'): Promise<void> {
+        const token = spiderUpdate.rtoken;
+        if (!token) {
+            return;
+        }
         return Axios.get(`${process.env.STATUS_REPORT_URL}`, {
             params: {
                 index: `${process.env.FEEDER_ID}`,
@@ -25,6 +34,7 @@ export class ReportingUtil {
                 job: spiderUpdate.job,
                 phase: phase,
                 status: status,
+                rtoken: token,
                 message: message
             }
         }).then(_ => {

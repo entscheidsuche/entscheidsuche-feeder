@@ -38,6 +38,7 @@ app.post("/", async (req, res) => {
   // rtoken kommt als Query-Parameter 'token' (nicht im Body -> Body bleibt die Jobs-Datei).
   // Fehlt er, indexiert der Feeder normal, meldet aber keinen Status (erlaubt manuelle Aufrufe).
   const token = typeof req.query.token === "string" ? req.query.token : undefined;
+  spiderUpdate.rtoken = token;
   console.log(`${new Date().toISOString()} processing spider ${spiderUpdate.spider} with timestamp ${spiderUpdate.time}`);
   try {
     await processor.process(spiderUpdate);

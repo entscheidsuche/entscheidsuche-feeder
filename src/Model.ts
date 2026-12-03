@@ -31,7 +31,11 @@ export type SpiderUpdate = {
     job: string,
     jobtyp: string,
     time: string,
-    dateien: SpiderFiles
+    dateien: SpiderFiles,
+    // rtoken vom Konsolidierer. Kommt NICHT aus der Jobs-Datei, sondern wird in App.ts aus dem
+    // Query-Parameter 'token' gesetzt. Haengt am SpiderUpdate, damit auch die spaeteren
+    // Chunk-Meldungen (ChunkQueue, Phase 'chunk') ihn mitsenden koennen.
+    rtoken?: string
 }
 
 export type IntText = {
