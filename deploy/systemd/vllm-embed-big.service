@@ -1,0 +1,52 @@
+# systemd unit for the vLLM embedding server used for big chunks (Qwen/Qwen3-Embedding-8B).
+#
+# Install (vLLM in a virtualenv, e.g. python3 -m venv ~/vllm-venv && ~/vllm-venv/bin/pip install vllm):
+#   sudo cp deploy/systemd/vllm-embed-big.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now vllm-embed-big
+# Logs:
+#   journalctl -u vllm-embed-big -f
+#
+# Both embedding servers share one GPU: the --gpu-memory-utilization values of
+# vllm-embed-big and vllm-embed-micro must add up to less than 1.0. Older vLLM
+# versions use --task embed instead of --runner pooling.
+#
+# --scheduling-policy priority: the import keeps the server busy with long
+# batches. Requests with a lower "priority" value are handled first, so the
+# feeder sends its requests with EMBED_PRIORITY (e.g. 10), and search queries
+# from the frontend (default 0) skip ahead of them instead of waiting seconds.
+#
+# --quantization fp8_per_tensor (formerly "fp8"): the 8B model on big chunks is the bottleneck of the import
+# (GPU compute). FP8 quantizes the weights at load time (about 8 GB instead of 16)
+# and is about 1.5-2x faster on Ada/Hopper GPUs (L40S, RTX 4090/6000 Ada, H100),
+# which have FP8 hardware. On Ampere (A100, A6000, RTX 3090) it saves memory but
+# barely speeds things up. Switching it on or off changes the vectors slightly:
+# re-embed the big chunk index (delete it and re-import) rather than mixing both.
+
+[Unit]
+Description=vLLM embedding server (big chunks, Qwen/Qwen3-Embedding-8B)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=piribauer
+WorkingDirectory=/home/piribauer
+ExecStart=/home/piribauer/vllm-venv/bin/vllm serve Qwen/Qwen3-Embedding-8B \
+    --runner pooling \
+    --scheduling-policy priority \
+    --served-model-name qwen3-embedding-8b \
+    --quantization fp8_per_tensor \
+    --host 127.0.0.1 --port 8001 \
+    --gpu-memory-utilization 0.60 \
+    --max-model-len 8192
+# Only count as started once the model is loaded and /health answers, so the
+# feeder starts against a ready server. Give up at once if vLLM has exited.
+ExecStartPost=/bin/sh -c 'until curl -sf -o /dev/null http://127.0.0.1:8001/health; do kill -0 "$$MAINPID" 2>/dev/null || exit 1; sleep 2; done'
+# Downloading and loading the model can take a while on first start.
+TimeoutStartSec=900
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
